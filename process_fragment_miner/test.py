@@ -72,6 +72,7 @@ def evaluation(
     scorer_kwargs=None,
     noise_threshold=0,
     max_depth=1000,
+    min_depth=2,
     miner="inductive",
     show_fragment_plots=True,
     show_root_plot=False,
@@ -105,6 +106,7 @@ def evaluation(
         show_fragment_plots (bool): Whether to visualise fragment models.
         show_root_plot (bool): Whether to visualise the root model.
         max_depth (int): Maximum depth for subtrace extraction (default 1000).
+        min_depth (int): Minimum depth for subtrace extraction (default 2).
         miner (str): Which process discovery algorithm to use for mining fragment subprocess models.
         dependency_threshold (float): Threshold for edge inclusion in dependency graph (default 0.2).
     """
@@ -139,7 +141,7 @@ def evaluation(
             )
 
             # Extract top subtraces from the dependency graph
-            subtraces = pfm.extract_subtraces(max_depth=max_depth, min_depth=2, top_k=math.inf)
+            subtraces = pfm.extract_subtraces(max_depth=max_depth, min_depth=min_depth, top_k=math.inf)
 
             # Select best disjoint subset of fragments
             score, fragments, individual_scores, algorithm_used = pfm.mine_best_fragments(
@@ -187,7 +189,8 @@ def evaluation(
                     html(f'<br><b>Metrics:</b> {_fmt_metrics(m)}')
                     txt(f'    Metrics: {_fmt_metrics(m)}')
 
-                visualize_process_model(fragment_models[idx])
+                fragment_log = filter_activities(event_log, acts)
+                visualize_process_model(fragment_models[idx], event_log=fragment_log)
 
             if mean_metrics is not None:
                 mm = (f'fi={mean_metrics["fi_mean"]:.4f}  pr={mean_metrics["pr_mean"]:.4f}  '

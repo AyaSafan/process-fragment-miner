@@ -105,9 +105,17 @@ def calculate_metrics(model, event_log):
     else:
         raise TypeError(f"Expected a ProcessTree, BPMN, or (PetriNet, marking, marking) tuple, got {type(model)}")
     
-    # Align-ETConformance metrics
+    # Align-ETConformance metrics (suppress tqdm progress bars)
+    import logging
+    log_level = logging.getLogger().level
+    logging.getLogger().setLevel(logging.WARNING)
+    os.environ["TQDM_DISABLE"] = "1"
+
     log_fitness = pm4py.fitness_alignments(event_log, net, initial_marking, final_marking, multi_processing=False)['log_fitness']
     precision = pm4py.precision_alignments(event_log, net, initial_marking, final_marking, multi_processing=False)
+
+    del os.environ["TQDM_DISABLE"]
+    logging.getLogger().setLevel(log_level)
 
     denominator = log_fitness + precision
     f1 = 2 * (log_fitness * precision) / denominator if denominator != 0 else 0.0
@@ -340,7 +348,7 @@ def get_fragment_first_last_events(fragment_log, include_end=True):
 #  Core mining — projection + inductive miner
 # ---------------------------------------------------------------------------
 
-def mine_process_tree(event_log, noise_threshold=0.2, activity_names=None, miner="inductive"):
+def mine_process_model(event_log, noise_threshold=0.2, activity_names=None, miner="inductive"):
     """
     Core mining step: optionally **project** the log to *activity_names*,
     then run the specified miner to obtain a process model.
@@ -441,7 +449,7 @@ def mine_and_visualize_model(
             ``(model, event_log, fragment_mapping?)`` or
             ``(event_log, fragment_mapping?)``.
     """
-    model, projected_log = mine_process_tree(
+    model, projected_log = mine_process_model(
         event_log, activity_names=activity_names, noise_threshold=noise_threshold,
     )
 
@@ -498,7 +506,7 @@ def mine_fragment_subprocess(
                 "start_events": [...], "end_events": [...]}``
     """
     # --- 1. Projection + 2. Mine (shared core) ---
-    model, fragment_log = mine_process_tree(
+    model, fragment_log = mine_process_model(
         event_log, activity_names=fragment_activities, noise_threshold=noise_threshold,
         miner=miner,
     )
@@ -614,7 +622,7 @@ def mine_all_fragment_models_and_root(
 
     # --- 3. Mine root model ---
     root_activity_names = list(get_unique_activities(root_log))
-    root_model, root_log = mine_process_tree(
+    root_model, root_log = mine_process_model(
         root_log, activity_names=root_activity_names, noise_threshold=noise_threshold,
         miner=miner,
     )
@@ -907,3 +915,133 @@ def save_process_trees(process_trees, output_path):
 #     pn_visualizer.view(gviz)
 #     if quality_measures:
 #         print(calculate_metrics(process_tree, event_log))
+
+
+# ---------------------------------------------------------------------------
+#  Hyperparameter optimization
+# ---------------------------------------------------------------------------
+
+def optimize_hyperparameters(
+    event_log,
+    param_grid,
+    metric="F1",
+    show_plots=False,
+    noise_threshold=0.2,
+    miner="inductive",
+):
+    """
+    Grid search over hyperparameter combinations for ProcessFragmentMiner.
+
+    Args:
+        event_log: PM4Py EventLog object.
+        param_grid (dict): Parameter grid with keys:
+            - methods: list of scoring methods (e.g., ['heuristic', 'bigram'])
+            - max_depth: list of max depths (e.g., [10, 20, 50])
+            - dependency_threshold: list of thresholds (e.g., [0.1, 0.3, 0.5])
+            - miner: list of miners (e.g., ['inductive', 'split'])
+        metric (str): Metric to optimize ('F1', 'fi', 'pr', 'CFC', 'size').
+        show_plots (bool): Whether to show fragment plots.
+        noise_threshold (float): Noise threshold for process discovery.
+        miner (str): Default miner (can be overridden by param_grid).
+
+    Returns:
+        list: List of (params, metrics) tuples sorted by the target metric.
+    """
+    from process_fragment_miner.miner import ProcessFragmentMiner
+    import math
+    import logging
+    import io
+    import sys
+    from process_fragment_miner.adapters.pm4py_adapter import load_event_log
+
+    # Suppress pm4py progress bars globally
+    class _SuppressProgressBar:
+        def write(self, s):
+            if 'it/s]' not in s and '%' not in s:
+                sys.__stderr__.write(s)
+        def flush(self):
+            pass
+
+    old_stdout, old_stderr = sys.stdout, sys.stderr
+    sys.stdout = _SuppressProgressBar()
+    sys.stderr = _SuppressProgressBar()
+    logging.getLogger("pm4py").setLevel(logging.WARNING)
+
+    try:
+        results = []
+
+        methods_list = param_grid.get("methods", ["heuristic"])
+        max_depth_list = param_grid.get("max_depth", [10])
+        dep_threshold_list = param_grid.get("dependency_threshold", [0.2])
+        miner_list = param_grid.get("miner", [miner])
+
+        # Generate all combinations
+        for method in methods_list:
+            for max_depth in max_depth_list:
+                for dep_threshold in dep_threshold_list:
+                    for m in miner_list:
+                        params = {
+                            "method": method,
+                            "max_depth": max_depth,
+                            "dependency_threshold": dep_threshold,
+                            "miner": m,
+                        }
+
+                        try:
+                            # Run fragment mining for single method
+                            pfm = ProcessFragmentMiner(
+                                event_log=event_log,
+                                scorer=method,
+                                dependency_threshold=dep_threshold,
+                            )
+                            subtraces = pfm.extract_subtraces(
+                                max_depth=max_depth, min_depth=2, top_k=math.inf
+                            )
+                            score, fragments, _, _ = pfm.mine_best_fragments(
+                                subtraces=subtraces,
+                                score_agg="sum",
+                                alpha=0.0,
+                                beam_size=50,
+                                max_memory_mb=10000,
+                                return_details=True,
+                                method="dp",
+                                ensure_coverage=True,
+                            )
+
+                            if not fragments:
+                                results.append((params, {"F1": 0, "fi": 0, "pr": 0}))
+                                continue
+
+                            # Mine fragment models and root
+                            out = mine_all_fragment_models_and_root(
+                                event_log,
+                                fragments,
+                                include_end_events=True,
+                                compute_metrics=True,
+                                show_root_plot=False,
+                                show_fragment_plots=show_plots,
+                                noise_threshold=noise_threshold,
+                                miner=m,
+                            )
+                            root_log, root_metrics, mean_metrics, _, _, _, _, _ = out
+
+                            # Combine root and mean fragment metrics
+                            combined_metrics = {}
+                            if root_metrics:
+                                combined_metrics.update(root_metrics)
+                            if mean_metrics:
+                                combined_metrics.update(mean_metrics)
+
+                            results.append((params, combined_metrics))
+
+                        except Exception as e:
+                            print(f"Error with params {params}: {e}")
+                            results.append((params, {"F1": 0, "fi": 0, "pr": 0, "error": str(e)}))
+
+        # Sort by mean fragment metric (descending), then by mean CFC (ascending) as tiebreaker
+        results.sort(key=lambda x: (x[1].get(f"{metric}_mean", x[1].get(metric, 0)), -x[1].get("CFC_mean", x[1].get("CFC", 0))), reverse=True)
+        return results
+
+    finally:
+        sys.stdout = old_stdout
+        sys.stderr = old_stderr
